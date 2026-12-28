@@ -23,7 +23,7 @@ html{scroll-padding-bottom:132px}.note{pointer-events:bounding-box}*{box-sizing:
 </aside>
 <main><header><div class="row"><button id="mobile">☰ Library</button><span class="caption" id="tag"></span></div><div class="row"><span id="status"></span><button id="upload">Import</button><button id="export">Export ↓</button><button id="edit" class="dark">Edit / Admin</button></div></header>
 <div class="heading" id="titleRow"><h1 id="title"></h1><button id="rename">Rename</button></div><form id="renamer" hidden><input id="songName" aria-label="Song name" required maxlength="180"><button class="hot" type="submit">Save name</button><button id="cancelRename" type="button">Cancel</button></form><div id="meta"></div>
-<div id="parts"></div><div class="row"><small id="roleInfo"></small><button id="restoreRoles" hidden>Restore previous tabs</button></div>
+<div id="parts"></div><div class="row"><button id="scanOne">Recheck guitar</button><button id="scanAll">Recheck library</button></div><dialog id="scanning"><p id="scanProgress"></p><button id="stopScan">Stop after this song</button></dialog><div class="row"><small id="roleInfo"></small><button id="restoreRoles" hidden>Restore previous tabs</button></div>
 <div id="soundTools"><div class="row">
 <label>Quantize<select id="grid"><option value="1">1/4 note</option><option value="2">1/8 note</option><option value="3">1/8 triplet</option><option value="4">1/16 note</option><option value="6">1/16 triplet</option><option value="8">1/32 note</option></select></label>
 <label><span>Strength · <output id="strengthVal"></output></span><input id="strength" type="range" min="0" max="100" step="1"></label>
@@ -51,6 +51,93 @@ function rememberTiming(e){
  if(!Number.isFinite(e[5])||!Number.isFinite(e[6])){e[5]=e[0];e[6]=e[1];e[7]=0}
 }
 // Guitar roles are determined by attack timing, overlap and recurring strum shapes.
+// Offline second pass. Collect harmonic peaks and their envelopes every 16 ms.
+function extraAttacks(x,d){
+ const step=352,sr=22050,N=4096,W=2048,frames=Math.ceil(x.length/step);
+ const re=new Float32Array(N),im=new Float32Array(N),mag=new Float32Array(N/2);
+ const cos=mag.map((_,i)=>Math.cos(2*Math.PI*i/N)),sin=mag.map((_,i)=>Math.sin(2*Math.PI*i/N));
+ const reverse=new Uint16Array(N);for(let i=1;i<N;i++)reverse[i]=(reverse[i>>1]>>1)|((i&1)<<11);
+ const win=mag.map((_,i)=>.5-.5*Math.cos(2*Math.PI*i/W));
+ const bins=Array.from({length:49},(_,k)=>440*2**((k+40-69)/12)*N/sr);
+ const levels=bins.map(()=>new Float32Array(frames)),peaks=new Float32Array(frames);
+ for(let t=0;t<frames;t++){
+  im.fill(0);re.fill(0);
+  for(let i=0;i<W;i++)re[reverse[i]]=(x[t*step+i-W/2]||0)*win[i];
+  for(let half=1;half<N;half*=2){
+   const stride=N/(2*half);
+   for(let p=0;p<N;p+=2*half)for(let k=0;k<half;k++){
+    const a=p+k,b=a+half,c=cos[k*stride],s=sin[k*stride];
+    let u=re[b]*c+im[b]*s,v=im[b]*c-re[b]*s;
+    re[b]=re[a]-u;im[b]=im[a]-v;re[a]+=u;im[a]+=v
+   }
+  }
+  for(let j=0;j<1100;j++)mag[j]=Math.sqrt(re[j]**2+im[j]**2);
+  for(let k=0;k<bins.length;k++){
+   let f=bins[k],m=Math.round(f),r=Math.max(1,Math.floor(f*.028)),p=m;
+   for(let j=m-r;j<=m+r;j++)if(mag[j]>mag[p])p=j;
+   if(mag[p]<mag[p-1]||mag[p]<mag[p+1])continue;
+   const refined=p+.5*(mag[p-1]-mag[p+1])/(mag[p-1]+mag[p+1]-2*mag[p]||1);
+   if(Math.abs(refined/f-1)>.03)continue;
+   const partial=h=>{let j=Math.round(refined*h);return Math.max(mag[j-1],mag[j],mag[j+1])};
+   const a=mag[p],b=partial(2),c=partial(3);
+   let v=a+Math.min(a,b)*.54+Math.min(a,c)*.34;
+   if(k>=12&&partial(.5)>a*.75&&c<a*.35)v*=.19;
+   if(k>=19&&partial(1/3)>a*.75&&b<a*.45)v*=.22;
+   levels[k][t]=v;peaks[t]=Math.max(peaks[t],v)
+  }
+ }
+ const floor=peaks.slice().sort()[Math.floor(frames*.9)]*.14,notes=[],known=guitarSeconds(d);
+ for(let k=0;k<bins.length;k++){
+  const a=levels[k],n=k+40,prior=known.filter(e=>e[2]===n);
+  let prev=-10;
+  for(let t=2;t<frames-4;t++){
+   const v=a[t],time=t*step/sr;
+   if(v<=floor||v<peaks[t]*.56||v<a[t-1]||v<a[t+1]||t-prev<6)continue;
+   const dip=Math.min(...a.subarray(Math.max(0,t-6),t-1));
+   if(dip>v*.24)continue;
+   let start=t,end=t;
+   while(start>0&&a[start-1]>v*.37&&start>t-6)start--;
+   while(end<frames&&a[end]>v*.23&&end<t+100)end++;
+   if(end-start<8||end-t<2)continue;
+   const hit=start*step/sr;
+   if(prior.some(e=>Math.abs(e[0]-hit)<.098||e[0]<hit&&e[1]>hit&&(dip>v*.19||hit-e[0]<.16)))continue;
+   if(!prior.some(e=>Math.abs(e[0]-time)<6)&&(v<peaks[t]*.9||end-start<14))continue;
+   if(!prior.some(e=>Math.abs(e[0]-time)<6)&&(!known.some(e=>Math.abs(e[0]-time)<1.6)||end-start<10))continue;
+   if(v<peaks[t]*.76&&!prior.some(e=>Math.abs(e[0]-time)<3)&&end-start<9)continue;
+   notes.push([hit,end*step/sr,n,v/(peaks[t]+1e-8),1]);prev=t
+  }
+ }
+ return notes.sort((a,b)=>a[0]-b[0])
+}
+async function scanLibrary(all){
+ const batch=(all?songs:[s]).filter(d=>!d.roleVersion&&d.id!=='study'&&d.audio.Original&&d.tracks.some(t=>t.kind==='Guitar'));
+ if(!batch.length)return toast('No unprocessed guitar recordings here.');
+ if(!confirm('Recheck '+batch.length+' recording(s) for missed attacks and regroup guitar tabs into chords and melody? Keep this tab open. Previous tracks can be restored per song.'))return;
+ pause();let done=0,errors=0,added=0;const last=s.id;
+ const dialog=$('scanning');dialog.showModal();
+ try{
+  const ctx=new OfflineAudioContext(1,1,22050);
+  for(const old of batch){
+   $('scanProgress').textContent='Checking '+(done+errors+1)+' / '+batch.length+' · '+old.title;
+   await new Promise(r=>setTimeout(r,25));
+   if(!dialog.open)break;
+   try{
+    const label=Object.keys(old.audio).find(k=>/backing|instrumental|accompaniment|no voice|without voice|guitar isolated/i.test(k));
+    const src=old.audio[label]||old.audio.Original;
+    let buf=await ctx.decodeAudioData(Uint8Array.from(atob(src.split(',')[1]),c=>c.charCodeAt(0)).buffer);
+    const attacks=extraAttacks(buf.getChannelData(0),old);
+    const d=await mergeRoles(old,{attacks,roleVersion:'local-3',checked:true});
+    const tx=db.transaction('songs','readwrite');tx.objectStore('songs').put(d);
+    await new Promise((ok,no)=>{tx.oncomplete=ok;tx.onabort=no});
+    songs.splice(songs.indexOf(old),1,d);done++;added+=guitarSeconds(d).length-guitarSeconds(old).length
+   }catch(e){errors++;console.warn('Recording skipped',e.name)}
+  }
+ }finally{
+  dialog.close();load(songs.find(d=>d.id===last)||s);toast(done+' updated · '+added+' extra attacks · '+errors+' skipped')
+ }
+}
+btn('scanOne',()=>scanLibrary(false));btn('scanAll',()=>scanLibrary(true));btn('stopScan',()=>$('scanning').close());
+
 function guitarRoles(notes,d){
  const rate=d.bpm/60,groups=[],parts=[[],[]],events=notes.slice().sort((x,y)=>x[0]-y[0]);
  for(const e of events){
@@ -152,7 +239,7 @@ function applyRoles(d,rows){
 async function mergeRoles(old,pack){
  let d={...old};
  const prior=guitarSeconds(old);
- const notes=await backingFilter(old,pack.attacks);
+ const notes=pack.checked?pack.attacks:await backingFilter(old,pack.attacks);
  // Retain every existing note. Match each new attack to at most one old event.
  let used=new Set(),rows=prior.slice();
  for(const event of notes){
@@ -272,6 +359,8 @@ async function voiceSource(d,src){
 }
 let soloView=true;
 function controls(){
+ $('scanOne').hidden=!!s.roleVersion||!s.audio.Original||!s.tracks.some(t=>t.kind==='Guitar');
+ $('scanAll').hidden=!songs.some(d=>!d.roleVersion&&d.audio.Original&&d.tracks.some(t=>t.kind==='Guitar'));
  $('restoreRoles').hidden=!s.beforeRoles;
  $('roleInfo').textContent=s.roleInfo||(s.revision===3?'Chords and melody are playing roles. Listen for bleed from other parts.':'');
  $('grid').value=s.grid;$('strength').value=s.strength;$('strengthVal').textContent=s.strength+'%';
@@ -416,7 +505,7 @@ btn('click',()=>{clean();met=!met;$('click').classList.toggle('active',met);seek
 btn('follow',()=>{follow=!follow;$('follow').classList.toggle('active',follow)});
 function loopLabel(){$('loop').textContent=loop?'Loop '+clock(loop[0])+'–'+clock(loop[1]):'Loop off';$('loop').classList.toggle('active',!!loop)}
 btn('loop',()=>{if(loop)loop=null;else{let b=Math.max(0,Math.floor(beat(current())/s.beats))*s.beats;loop=[Math.max(0,sec(b)),Math.min(duration(),sec(b+s.beats))];if(loop[1]<=loop[0])loop=null}loopLabel()});
-document.addEventListener('keydown',e=>{if(e.code==='Space'&&!e.target.closest('button,input,textarea,select')){e.preventDefault();$('play').click()}});
+document.addEventListener('keydown',e=>{if(!$('scanning').open&&e.code==='Space'&&!e.target.closest('button,input,textarea,select')){e.preventDefault();$('play').click()}});
 function shift(n){clean();pause();semi=n;draw()}
 $('shift').onchange=e=>shift(+e.target.value-12);btn('normalize',()=>shift((9-pitches.indexOf(s.key)+18)%12-6));
 $('show').onchange=e=>switchPart(+e.target.value);
