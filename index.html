@@ -112,7 +112,7 @@ function extraAttacks(x,d){
 async function scanLibrary(all){
  const batch=(all?songs:[s]).filter(d=>!d.roleVersion&&d.id!=='study'&&d.audio.Original&&d.tracks.some(t=>t.kind==='Guitar'));
  if(!batch.length)return toast('No unprocessed guitar recordings here.');
- if(!confirm('Recheck '+batch.length+' recording(s) for missed attacks and regroup guitar tabs into chords and melody? Keep this tab open. Previous tracks can be restored per song.'))return;
+ if(!confirm('Recheck '+batch.length+' recording(s) for missed attacks and keep one accompaniment tab? Keep this tab open. Previous tracks can be restored per song.'))return;
  pause();let done=0,errors=0,added=0;const last=s.id;
  const dialog=$('scanning');dialog.showModal();
  try{
@@ -138,50 +138,42 @@ async function scanLibrary(all){
 }
 btn('scanOne',()=>scanLibrary(false));btn('scanAll',()=>scanLibrary(true));btn('stopScan',()=>$('scanning').close());
 
+function singleBacking(d){
+ const backing=d.tracks.filter(t=>t.kind!=='Voice'),voice=d.tracks.filter(t=>t.kind==='Voice');
+ function combine(group,vocal){
+  if(!group.length)return [];
+  if(group.length===1){
+   const t=group[0];
+   if(!vocal&&/^Guitar(?: \d+)? · /.test(t.name))t.name='Accompaniment';
+   return [t]
+  }
+  const kind=vocal?'Voice':group.every(t=>t.kind===group[0].kind)?group[0].kind:'Other';
+  const events=group.flatMap(t=>t.events).sort((a,b)=>a[0]-b[0]||b[2]-a[2]);
+  const strings=tuning(kind);let at=-1,used=new Set();
+  for(const e of events){
+   if(e[0]!==at){at=e[0];used.clear()}
+   const fits=k=>!used.has(k)&&e[2]>=strings[k]&&e[2]-strings[k]<=24;
+   let k=e[3]-1;
+   if(!fits(k))k=strings.findIndex((_,j)=>fits(j));
+   e[3]=k+1;if(k>=0)used.add(k)
+  }
+  return [{kind,name:vocal?'Voice':'Accompaniment',events}]
+ }
+ d.tracks=[...combine(backing,false),...combine(voice,true)];
+ if(d.toneStats||d.revision===2){
+  d.notes=(d.notes||'').replace(/Guitar parts are tone estimates[^.]*\. Different playing techniques[^.]*\. ?/g,'');
+  delete d.toneStats
+ }
+ return d
+}
 function guitarRoles(notes,d){
- const rate=d.bpm/60,groups=[],parts=[[],[]],events=notes.slice().sort((x,y)=>x[0]-y[0]);
- for(const e of events){
-  let g=groups.at(-1);
-  if(!g||e[0]-g.start>.116||e[0]-g.last>.073||g.keys.has(e[2])||g.rows.length===6||g.end<e[0]-.008){
-   g={start:e[0],end:e[1],keys:new Set(),rows:[]};groups.push(g)
-  }
-  g.last=e[0];g.end=Math.min(e[1],g.end);g.keys.add(e[2]);g.rows.push(e)
- }
- const intersection=(a,b)=>a.rows.filter(e=>b.keys.has(e[2])).length;
- for(const [j,g] of groups.entries()){
-  const near=groups.slice(Math.max(0,j-15),j+16).filter(h=>h!==g&&Math.abs(h.start-g.start)<5&&h.rows.length>=2);
-  const related=near.filter(h=>intersection(h,g)>=2);
-  let chord=g.rows.length>=3||g.rows.length===2&&(related.length||g.last-g.start<.048&&g.end-g.last>.07);
-  // A single rearticulated string can join a repeated strum, but leave independent runs intact.
-  let anchor=g.start;
-  if(g.rows.length===1){
-   const h=[groups[j-1],groups[j+1]].find(h=>h&&h.rows.length>=3&&Math.max(g.start-h.last,h.start-g.last)<.078&&Math.abs(g.start-h.start)<.18&&!h.keys.has(g.rows[0][2])&&h.rows.length<6);
-   if(h&&near.some(k=>k!==h&&k.keys.has(g.rows[0][2])&&intersection(k,h)>=2)){chord=true;anchor=h.start}
-  }
-  for(const e of g.rows){
-   const a=Math.max(0,(e[0]-d.offset)*rate),l=Math.max(.02,(e[1]-e[0])*rate);
-   let lead=false;
-   if(chord&&g.rows.length>=4&&related.length>=2&&!related.some(h=>h.keys.has(e[2]))){
-    const neighbours=[groups[j-1],groups[j+1]].filter(h=>h?.rows.length===1&&Math.abs(g.start-h.start)<.54);
-    lead=neighbours.length===2&&e[1]-e[0]>.16&&related.some(h=>intersection(h,g)>=3)
-   }
-   const part=chord&&!lead?0:1;
-   let b=Math.max(0,Math.round(((part?e[0]:anchor)-d.offset)*rate*4)/4);
-   const length=Math.max(.25,Math.round((a+l)*4)/4-b);
-   parts[part].push([b,length,e[2],0,e[5]||'',+a.toFixed(5),+l.toFixed(5),e[6]||0,b,length])
-  }
- }
- return parts.map((rows,i)=>{
-  const strings=[64,59,55,50,45,40],last=new Map();
-  for(const e of rows.slice().sort((x,y)=>x[0]-y[0]||y[2]-x[2])){
-   const candidates=strings.map((n,k)=>[k+1,e[2]-n]).filter(([k,f])=>f>=0&&f<=24&&last.get(k)?.[0]!==e[0]);
-   const cost=([k,f])=>f+(last.get(k)&&last.get(k)[0]+last.get(k)[1]>e[0]?4:0);
-   candidates.sort((a,b)=>cost(a)-cost(b));
-   if(!candidates.length)continue;
-   const k=e[3]=candidates[0][0],p=last.get(k);if(p)p[9]=p[1]=Math.min(p[1],e[0]-p[0]);last.set(k,e)
-  }
-  return {name:i?'Guitar · Melody':'Guitar · Chords',kind:'Guitar',events:rows}
- }).filter(t=>t.events.length)
+ const rate=d.bpm/60;
+ if(!notes.length)return [];
+ const events=notes.map(e=>{
+  const a=Math.max(0,(e[0]-d.offset)*rate),l=Math.max(.02,(e[1]-e[0])*rate);
+  return [a,l,e[2],0,e[5]||'',a,l,e[6]||0]
+ }).sort((a,b)=>a[0]-b[0]);
+ return [{name:'Accompaniment',kind:'Guitar',events}]
 }
 function keepAttacks(t){
  if(t.kind!=='Guitar')return;
@@ -232,7 +224,7 @@ function applyRoles(d,rows){
  const parts=guitarRoles(rows,d);
  if(!parts.length)throw Error('No guitar notes found');
  const score={tracks:parts,chords:[]};quantize(score,d.grid||4,d.strength??100);
- d.tracks=[...parts,...other];d.revision=3;
+ d.tracks=[...parts,...other];d.revision=3;singleBacking(d);
  d.notes=(d.notes||'').replace(/Guitar parts are tone estimates[^.]*\. Different playing techniques[^.]*\. ?/g,'');
  delete d.toneStats
 }
@@ -265,7 +257,7 @@ async function mergeRoles(old,pack){
 function restoreRoles(){
  if(!s.beforeRoles)return;
  if(!confirm('Restore the tracks from before the guitar update? You can undo this change.'))return;
- change(()=>{Object.assign(s,s.beforeRoles);delete s.beforeRoles;delete s.roleVersion;delete s.roleInfo;track=0;chosen=-1;mute=[];vol=[]})
+ change(()=>{Object.assign(s,s.beforeRoles);singleBacking(s);delete s.beforeRoles;delete s.roleVersion;delete s.roleInfo;track=0;chosen=-1;mute=[];vol=[]})
 }
 btn('restoreRoles',restoreRoles);
 
@@ -292,7 +284,7 @@ function prepare(d){
  if(d.strength==null){d.legacyPrint=fingerprint(d);quantize(d,4,100)}
  d.tuningAmount??=75;
  d.tuneTarget??='chromatic';
- return d
+ return singleBacking(d)
 }
 const intervals=[[0,2,4,5,7,9,11],[0,2,3,5,7,9,10],[0,1,3,5,7,8,10],[0,2,4,6,7,9,11],[0,2,4,5,7,9,10],[0,2,3,5,7,8,10],[0,1,3,5,6,8,10],[0,2,3,5,7,8,11],[0,2,3,5,7,9,11]];
 function destination(midi,d){
@@ -362,7 +354,7 @@ function controls(){
  $('scanOne').hidden=!!s.roleVersion||!s.audio.Original||!s.tracks.some(t=>t.kind==='Guitar');
  $('scanAll').hidden=!songs.some(d=>!d.roleVersion&&d.audio.Original&&d.tracks.some(t=>t.kind==='Guitar'));
  $('restoreRoles').hidden=!s.beforeRoles;
- $('roleInfo').textContent=s.roleInfo||(s.revision===3?'Chords and melody are playing roles. Listen for bleed from other parts.':'');
+ $('roleInfo').textContent=s.roleInfo||(s.revision===3?'All accompaniment notes share one tab.':'');
  $('grid').value=s.grid;$('strength').value=s.strength;$('strengthVal').textContent=s.strength+'%';
  $('tune').value=s.tuningAmount;$('tuneVal').textContent=s.tuningAmount+'%';$('target').value=s.tuneTarget;
  $('listen').textContent=soloView?'Backing off':'Backing on';$('listen').classList.toggle('active',!soloView);
@@ -408,7 +400,7 @@ async function importProjects(input){
      continue
     }
     const same=d.origin&&songs.find(x=>x.origin===d.origin&&x.revision===2&&x.template===d.template);
-    if(same&&d.template&&fingerprint(d)===d.template&&d.title===same.title&&d.strength===same.strength&&d.tuningAmount===same.tuningAmount&&d.tuneTarget===same.tuneTarget&&fingerprint(same)===same.template){skips++;continue}
+    if(same&&d.template&&fingerprint(d)===d.template&&d.title===same.title&&d.strength===same.strength&&d.tuningAmount===same.tuningAmount&&d.tuneTarget===same.tuneTarget&&!same.manuallyEdited){skips++;continue}
     const match=d.revision===2&&d.upgrades&&d.origin&&songs.find(x=>x.origin===d.origin&&x.revision!==2&&!x.manuallyEdited&&(fingerprint(x)===d.upgrades||x.legacyPrint===d.upgrades));
     if(match){d.id=match.id;d.title=match.title;songs.splice(songs.indexOf(match),1,d);replaced++}
     else{if(d.origin&&songs.some(x=>x.origin===d.origin))d.title+=' (copy)';d.id=crypto.randomUUID();songs.push(d)}
@@ -601,5 +593,5 @@ function admin(){
 }
 function refreshAudio(){$('source').innerHTML=opts(['Clean tabs',...Object.keys(s.audio)],0)}
 let request=indexedDB.open('mysongster',1);request.onupgradeneeded=()=>request.result.createObjectStore('songs',{keyPath:'id'});request.onerror=()=>toast('Allow site storage to open your library');
-request.onsuccess=()=>{db=request.result;let q=db.transaction('songs').objectStore('songs').getAll();q.onsuccess=()=>{songs=q.result.map(prepare);songs.sort((a,b)=>a.title.localeCompare(b.title));if(!songs.length)songs=[demo()];load(songs.find(x=>x.id===localStorage.getItem('currentSong'))||songs[0])}};
+request.onsuccess=()=>{db=request.result;let q=db.transaction('songs').objectStore('songs').getAll();q.onsuccess=()=>{songs=q.result.map(prepare);songs.sort((a,b)=>a.title.localeCompare(b.title));if(!songs.length)songs=[prepare(demo())];load(songs.find(x=>x.id===localStorage.getItem('currentSong'))||songs[0])}};
 </script></html>
