@@ -23,7 +23,7 @@ html{scroll-padding-bottom:132px}.note{pointer-events:bounding-box}*{box-sizing:
 </aside>
 <main><header><div class="row"><button id="mobile">☰ Library</button><span class="caption" id="tag"></span></div><div class="row"><span id="status"></span><button id="upload">Import</button><button id="export">Export ↓</button><button id="edit" class="dark">Edit / Admin</button></div></header>
 <div class="heading" id="titleRow"><h1 id="title"></h1><button id="rename">Rename</button></div><form id="renamer" hidden><input id="songName" aria-label="Song name" required maxlength="180"><button class="hot" type="submit">Save name</button><button id="cancelRename" type="button">Cancel</button></form><div id="meta"></div>
-<div id="parts"></div>
+<div id="parts"></div><div class="row"><small id="roleInfo"></small><button id="restoreRoles" hidden>Restore previous tabs</button></div>
 <div id="soundTools"><div class="row">
 <label>Quantize<select id="grid"><option value="1">1/4 note</option><option value="2">1/8 note</option><option value="3">1/8 triplet</option><option value="4">1/16 note</option><option value="6">1/16 triplet</option><option value="8">1/32 note</option></select></label>
 <label><span>Strength · <output id="strengthVal"></output></span><input id="strength" type="range" min="0" max="100" step="1"></label>
@@ -50,6 +50,138 @@ function fingerprint(d){
 function rememberTiming(e){
  if(!Number.isFinite(e[5])||!Number.isFinite(e[6])){e[5]=e[0];e[6]=e[1];e[7]=0}
 }
+// Guitar roles are determined by attack timing, overlap and recurring strum shapes.
+function guitarRoles(notes,d){
+ const rate=d.bpm/60,groups=[],parts=[[],[]],events=notes.slice().sort((x,y)=>x[0]-y[0]);
+ for(const e of events){
+  let g=groups.at(-1);
+  if(!g||e[0]-g.start>.116||e[0]-g.last>.073||g.keys.has(e[2])||g.rows.length===6||g.end<e[0]-.008){
+   g={start:e[0],end:e[1],keys:new Set(),rows:[]};groups.push(g)
+  }
+  g.last=e[0];g.end=Math.min(e[1],g.end);g.keys.add(e[2]);g.rows.push(e)
+ }
+ const intersection=(a,b)=>a.rows.filter(e=>b.keys.has(e[2])).length;
+ for(const [j,g] of groups.entries()){
+  const near=groups.slice(Math.max(0,j-15),j+16).filter(h=>h!==g&&Math.abs(h.start-g.start)<5&&h.rows.length>=2);
+  const related=near.filter(h=>intersection(h,g)>=2);
+  let chord=g.rows.length>=3||g.rows.length===2&&(related.length||g.last-g.start<.048&&g.end-g.last>.07);
+  // A single rearticulated string can join a repeated strum, but leave independent runs intact.
+  let anchor=g.start;
+  if(g.rows.length===1){
+   const h=[groups[j-1],groups[j+1]].find(h=>h&&h.rows.length>=3&&Math.max(g.start-h.last,h.start-g.last)<.078&&Math.abs(g.start-h.start)<.18&&!h.keys.has(g.rows[0][2])&&h.rows.length<6);
+   if(h&&near.some(k=>k!==h&&k.keys.has(g.rows[0][2])&&intersection(k,h)>=2)){chord=true;anchor=h.start}
+  }
+  for(const e of g.rows){
+   const a=Math.max(0,(e[0]-d.offset)*rate),l=Math.max(.02,(e[1]-e[0])*rate);
+   let lead=false;
+   if(chord&&g.rows.length>=4&&related.length>=2&&!related.some(h=>h.keys.has(e[2]))){
+    const neighbours=[groups[j-1],groups[j+1]].filter(h=>h?.rows.length===1&&Math.abs(g.start-h.start)<.54);
+    lead=neighbours.length===2&&e[1]-e[0]>.16&&related.some(h=>intersection(h,g)>=3)
+   }
+   const part=chord&&!lead?0:1;
+   let b=Math.max(0,Math.round(((part?e[0]:anchor)-d.offset)*rate*4)/4);
+   const length=Math.max(.25,Math.round((a+l)*4)/4-b);
+   parts[part].push([b,length,e[2],0,e[5]||'',+a.toFixed(5),+l.toFixed(5),e[6]||0,b,length])
+  }
+ }
+ return parts.map((rows,i)=>{
+  const strings=[64,59,55,50,45,40],last=new Map();
+  for(const e of rows.slice().sort((x,y)=>x[0]-y[0]||y[2]-x[2])){
+   const candidates=strings.map((n,k)=>[k+1,e[2]-n]).filter(([k,f])=>f>=0&&f<=24&&last.get(k)?.[0]!==e[0]);
+   const cost=([k,f])=>f+(last.get(k)&&last.get(k)[0]+last.get(k)[1]>e[0]?4:0);
+   candidates.sort((a,b)=>cost(a)-cost(b));
+   if(!candidates.length)continue;
+   const k=e[3]=candidates[0][0],p=last.get(k);if(p)p[9]=p[1]=Math.min(p[1],e[0]-p[0]);last.set(k,e)
+  }
+  return {name:i?'Guitar · Melody':'Guitar · Chords',kind:'Guitar',events:rows}
+ }).filter(t=>t.events.length)
+}
+function keepAttacks(t){
+ if(t.kind!=='Guitar')return;
+ const prev=new Map();
+ for(const e of t.events.slice().sort((a,b)=>a[5]-b[5])){
+  const p=prev.get(e[2]);if(p&&e[0]<=p[0]+.001&&e[5]>p[5]+.02){
+   const gap=Math.min(.125,e[5]-p[5]);e[0]=+(p[0]+gap).toFixed(6);p[1]=Math.min(p[1],gap)
+  }
+  prev.set(e[2],e)
+ }
+}
+
+function guitarSeconds(d){
+ const result=[];
+ for(const t of d.tracks)if(t.kind==='Guitar')for(const e of t.events){
+  const a=d.offset+(e[5]??e[0])*60/d.bpm;
+  result.push([a,a+(e[6]??e[1])*60/d.bpm,e[2],1,1,e[4],e[7]||0])
+ }
+ return result
+}
+async function backingFilter(d,notes){
+ const label=Object.keys(d.audio).find(k=>/backing|instrumental|accompaniment|no voice|without voice|guitar isolated/i.test(k));
+ if(!label||!d.audio.Original)return notes;
+ const ctx=new OfflineAudioContext(1,1,22050);
+ async function decode(src){return (await ctx.decodeAudioData(Uint8Array.from(atob(src.split(',')[1]),c=>c.charCodeAt(0)).buffer)).getChannelData(0)}
+ let x,y;
+ try{[x,y]=await Promise.all([decode(d.audio.Original),decode(d.audio[label])])}catch{return notes}
+ // Compare energy at the same partials, at the same instant, in the mix and accompaniment.
+ function strength(z,a,n){
+  let total=0;
+  for(let h=1;h<=3;h++){
+   const k=2*Math.cos(2*Math.PI*440*2**((n-69)/12)*h/22050);
+   let p=0,q=0;
+   for(let j=0;j<1792;j++){let v=(z[a+j]||0)*(1-Math.abs(j-896)/896)+k*p-q;q=p;p=v}
+   total+=Math.sqrt(Math.max(0,p*p+q*q-k*p*q))/h
+  }
+  return total
+ }
+ const ratios=notes.map(([a,b,n])=>{
+  let i=Math.max(0,Math.round(a*22050)),j=i+Math.min(1600,Math.round((b-a)*9000));
+  return (strength(y,i,n)+strength(y,j,n))/(strength(x,i,n)+strength(x,j,n)+1e-6)
+ });
+ const normal=ratios.slice().sort((a,b)=>a-b)[Math.floor(.8*ratios.length)]||1;
+ return notes.filter((e,j)=>ratios[j]>.22*normal)
+}
+function applyRoles(d,rows){
+ const other=d.tracks.filter(t=>t.kind!=='Guitar');
+ const parts=guitarRoles(rows,d);
+ if(!parts.length)throw Error('No guitar notes found');
+ const score={tracks:parts,chords:[]};quantize(score,d.grid||4,d.strength??100);
+ d.tracks=[...parts,...other];d.revision=3;
+ d.notes=(d.notes||'').replace(/Guitar parts are tone estimates[^.]*\. Different playing techniques[^.]*\. ?/g,'');
+ delete d.toneStats
+}
+async function mergeRoles(old,pack){
+ let d={...old};
+ const prior=guitarSeconds(old);
+ const notes=await backingFilter(old,pack.attacks);
+ // Retain every existing note. Match each new attack to at most one old event.
+ let used=new Set(),rows=prior.slice();
+ for(const event of notes){
+  let best=-1,dist=.086;
+  for(let j=0;j<prior.length;j++){
+   let p=prior[j],delta=Math.abs(event[0]-p[0]);
+   if(!used.has(j)&&event[2]===p[2]&&delta<dist){best=j;dist=delta}
+  }
+  if(best<0){
+   const f=d.vocalHz?.[Math.round((event[0]+.045)*100)];
+   if(f&&Math.abs(69+12*Math.log2(f/440)-event[2])<.56&&!notes.some(z=>z!==event&&Math.abs(z[0]-event[0])<.055))continue;
+   rows.push(event)
+  }else{
+   used.add(best);const p=prior[best];
+   rows[best]=[event[0],Math.max(event[1],p[1]),event[2],event[3],event[4],p[5],p[6]]
+  }
+ }
+ d.beforeRoles={tracks:old.tracks,notes:old.notes,revision:old.revision||1,grid:old.grid,strength:old.strength};
+ applyRoles(d,rows);d.roleVersion=pack.roleVersion;
+ d.roleInfo=prior.length+' previous guitar notes · '+(rows.length-prior.length)+' additional attacks · check by ear';
+ return validate(d)
+}
+function restoreRoles(){
+ if(!s.beforeRoles)return;
+ if(!confirm('Restore the tracks from before the guitar update? You can undo this change.'))return;
+ change(()=>{Object.assign(s,s.beforeRoles);delete s.beforeRoles;delete s.roleVersion;delete s.roleInfo;track=0;chosen=-1;mute=[];vol=[]})
+}
+btn('restoreRoles',restoreRoles);
+
 function quantize(d,grid,amount){
  d.grid=grid;d.strength=amount;
  let snap=x=>Math.round(x*grid)/grid,mix=(a,b)=>Math.round((a+(b-a)*amount/100)*1e6)/1e6;
@@ -61,6 +193,7 @@ function quantize(d,grid,amount){
    const start=cached?e[8]:snap(a),len=cached?e[9]:Math.max(1/grid,snap(a+l)-start);
    e[0]=mix(a,start);e[1]=Math.max(.01,mix(l,len))
   }
+  if(amount)keepAttacks(t);
   if(amount)for(let e of [...t.events].sort((a,b)=>a[0]-b[0])){
    const id=e[3]&&t.kind==='Guitar'?'s'+e[3]:e[2];
    const p=prev.get(id);if(p&&e[0]-p[0]>=.01)p[1]=Math.min(p[1],+(e[0]-p[0]).toFixed(6));prev.set(id,e)
@@ -139,6 +272,8 @@ async function voiceSource(d,src){
 }
 let soloView=true;
 function controls(){
+ $('restoreRoles').hidden=!s.beforeRoles;
+ $('roleInfo').textContent=s.roleInfo||(s.revision===3?'Chords and melody are playing roles. Listen for bleed from other parts.':'');
  $('grid').value=s.grid;$('strength').value=s.strength;$('strengthVal').textContent=s.strength+'%';
  $('tune').value=s.tuningAmount;$('tuneVal').textContent=s.tuningAmount+'%';$('target').value=s.tuneTarget;
  $('listen').textContent=soloView?'Backing off':'Backing on';$('listen').classList.toggle('active',!soloView);
@@ -163,13 +298,26 @@ function closeName(){$('titleRow').hidden=false;$('renamer').hidden=true}
 btn('cancelRename',closeName);$('renamer').onsubmit=e=>{e.preventDefault();let name=$('songName').value.trim();if(!name)return;$('search').value='';change(()=>s.title=name);closeName()};
 $('songName').onkeydown=e=>{if(e.key==='Escape')closeName()};
 async function importProjects(input){
- pause();const last=s.id;let count=0,replaced=0,skips=0,hasDemo=false;
+ pause();const last=s.id;let count=0,replaced=0,skips=0,hasDemo=false;document.querySelector('main').inert=true;$('side').inert=true;document.querySelector('footer').inert=true;
  $('status').textContent='Reading projects…';
  try{
   for(const file of input.files){
    const data=JSON.parse(await file.text()),batch=Array.isArray(data)?data:[data];
    for(let d of batch)validate(d);
    for(let d of batch){
+    if(d.roleVersion==='attacks-3'&&d.attacks&&d.audio.Original){
+     if(!Array.isArray(d.attacks)||d.attacks.length>10000||d.attacks.some(e=>!Array.isArray(e)||e.length!==5||!e.every(Number.isFinite)||e[1]<=e[0]||!Number.isInteger(e[2])))throw Error('Invalid attack data');
+     let matches=songs.filter(x=>x.audio.Original===d.audio.Original&&x.tracks.some(t=>t.kind==='Guitar'));
+     if(matches.some(x=>x.roleVersion===d.roleVersion)){skips++;continue}
+     const old=matches.sort((x,y)=>(y.revision||1)-(x.revision||1))[0];
+     if(old)d=await mergeRoles(old,d);
+     else{delete d.attacks;d.id=crypto.randomUUID();prepare(d)}
+     const tx=db.transaction('songs','readwrite');tx.objectStore('songs').put(d);
+     await new Promise((ok,no)=>{tx.oncomplete=ok;tx.onabort=()=>no(Error('Storage full. Export before retrying.'))});
+     if(old){songs.splice(songs.indexOf(old),1,d);replaced++}else songs.push(d);
+     count++;s=d;$('status').textContent='Checking guitars '+count+' / '+batch.length;
+     continue
+    }
     const same=d.origin&&songs.find(x=>x.origin===d.origin&&x.revision===2&&x.template===d.template);
     if(same&&d.template&&fingerprint(d)===d.template&&d.title===same.title&&d.strength===same.strength&&d.tuningAmount===same.tuningAmount&&d.tuneTarget===same.tuneTarget&&fingerprint(same)===same.template){skips++;continue}
     const match=d.revision===2&&d.upgrades&&d.origin&&songs.find(x=>x.origin===d.origin&&x.revision!==2&&!x.manuallyEdited&&(fingerprint(x)===d.upgrades||x.legacyPrint===d.upgrades));
@@ -183,7 +331,8 @@ async function importProjects(input){
   }
  }catch(err){alert(err.message)}
  finally{
-  if(count){songs=songs.filter(x=>x.id!=='study'||x.manuallyEdited);$('search').value='';$('filter').selectedIndex=0;songs.sort((a,b)=>a.title.localeCompare(b.title));load(songs.find(x=>x.id===last&&x.revision===2)||s)}
+  document.querySelector('main').inert=false;$('side').inert=false;document.querySelector('footer').inert=false;
+  if(count){songs=songs.filter(x=>x.id!=='study'||x.manuallyEdited);$('search').value='';$('filter').selectedIndex=0;songs.sort((a,b)=>a.title.localeCompare(b.title));load(songs.find(x=>x.id===last&&x.revision>=2)||s)}
   else $('status').textContent='Ready';
   toast(count+' imported · '+replaced+' upgraded · '+skips+' unchanged');input.value=''
  }
